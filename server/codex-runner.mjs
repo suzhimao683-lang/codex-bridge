@@ -9,11 +9,25 @@ const ANSI_REGEX =
   // eslint-disable-next-line no-control-regex
   /[\u001B\u009B][[\]()#;?]*(?:(?:(?:[a-zA-Z\d]*(?:;[-a-zA-Z\d/#&.:=?%@~_]*)*)?\u0007)|(?:(?:\d{1,4}(?:;\d{0,4})*)?[\dA-PR-TZcf-nq-uy=><~]))/g;
 
-const MAX_STDERR_BYTES = 64 * 1024;
-const MAX_RAW_STDOUT_LINES = 200;
-const DEFAULT_TIMEOUT_SEC = 300;
-const MIN_TIMEOUT_SEC = 10;
-const MAX_TIMEOUT_SEC = 1800;
+export const LIMITS = Object.freeze({
+  MAX_STDERR_BYTES: 64 * 1024,
+  MAX_RAW_STDOUT_LINES: 200,
+  MAX_RAW_LINE_CHARS: 2048,
+  MAX_JSONL_LINE_BYTES: 2 * 1024 * 1024,
+  MAX_AGENT_MESSAGE_CHARS: 512 * 1024,
+  MAX_LAST_MESSAGE_FILE_BYTES: 512 * 1024,
+  MAX_COMMANDS_RECORDED: 100,
+  MAX_COMMAND_CHARS: 512,
+  MAX_FILES_RECORDED: 200,
+  MAX_FILE_PATH_CHARS: 512,
+  MAX_ERRORS_RECORDED: 50,
+  MAX_ERROR_CHARS: 2048,
+  MAX_METADATA_TOTAL_CHARS: 64 * 1024,
+  DEFAULT_TIMEOUT_SEC: 300,
+  MIN_TIMEOUT_SEC: 10,
+  MAX_TIMEOUT_SEC: 1800,
+  KILL_SETTLE_GRACE_MS: 3000,
+});
 
 const VALID_SANDBOXES = new Set([
   "read-only",
@@ -23,6 +37,11 @@ const VALID_SANDBOXES = new Set([
 const VALID_APPROVAL_MODES = new Set(["never", "auto-review"]);
 const VALID_EFFORTS = new Set(["low", "medium", "high", "xhigh"]);
 const VALID_WEB_SEARCH = new Set(["disabled", "cached", "indexed", "live"]);
+
+// Strict UUID (v1-v8) regex to prevent CLI option injection via thread_id.
+const UUID_REGEX =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const WINDOWS_SHELL_SCRIPT_REGEX = /\.(cmd|bat|com|vbs|ps1)$/i;
 
 let cachedResolution = null;
 const activeChildren = new Set();
@@ -35,108 +54,182 @@ export function clampTimeoutMs(timeoutSec) {
   const num =
     typeof timeoutSec === "number" && Number.isFinite(timeoutSec)
       ? timeoutSec
-      : DEFAULT_TIMEOUT_SEC;
-  const clamped = Math.min(Math.max(num, MIN_TIMEOUT_SEC), MAX_TIMEOUT_SEC);
+      : LIMITS.DEFAULT_TIMEOUT_SEC;
+  const clamped = Math.min(
+    Math.max(num, LIMITS.MIN_TIMEOUT_SEC),
+    LIMITS.MAX_TIMEOUT_SEC
+  );
   return Math.round(clamped * 1000);
 }
 
-function resolveWindowsAppxCodex() {
-  const repoKey =
-    "HKCU\\Software\\Classes\\Local Settings\\Software\\Microsoft\\Windows\\CurrentVersion\\AppModel\\Repository\\Packages";
-  let keysOut = "";
-  try {
-    keysOut = execFileSync(
-      "reg.exe",
-      ["query", repoKey, "/f", "OpenAI.Codex_*__2p2nqsd0c76g0", "/k"],
-      { encoding: "utf8", windowsHide: true, stdio: ["ignore", "pipe", "ignore"] }
-    );
-  } catch {
-    return null;
+export function validateSafeFlagValue(value, fieldName) {
+  if (typeof value !== "string") {
+    throw new Error(`${fieldName} must be a string.`);
   }
+  const trimmed = value.trim();
+  if (!trimmed) {
+    throw new Error(`${fieldName} must be non-empty.`);
+  }
+  if (trimmed.includes("\0") || /[\r\n]/.test(trimmed)) {
+    throw new Error(`${fieldName} contains disallowed control characters.`);
+  }
+  if (trimmed.startsWith("-")) {
+    throw new Error(
+      `${fieldName} must not start with '-' (received "${trimmed}").`
+    );
+  }
+  return trimmed;
+}
 
-  const keys = keysOut
-    .split(/\r?\n/)
-    .map((line) => line.trim())
-    .filter((line) => /^HKEY_CURRENT_USER\\/i.test(line))
-    .sort()
-    .reverse();
+export function validateThreadId(threadId) {
+  if (typeof threadId !== "string") {
+    throw new Error("thread_id must be a string.");
+  }
+  const trimmed = threadId.trim();
+  if (!trimmed) {
+    throw new Error("thread_id is required for codex_reply.");
+  }
+  if (trimmed === "--last" || trimmed === "last") {
+    return "--last";
+  }
+  if (!UUID_REGEX.test(trimmed)) {
+    throw new Error(
+      `Invalid thread_id "${trimmed}". Expected a session UUID or "--last".`
+    );
+  }
+  return trimmed;
+}
 
-  for (const key of keys) {
-    try {
-      const valOut = execFileSync(
-        "reg.exe",
-        ["query", key, "/v", "PackageRootFolder"],
-        {
-          encoding: "utf8",
-          windowsHide: true,
-          stdio: ["ignore", "pipe", "ignore"],
-        }
-      );
-      const match = valOut.match(/PackageRootFolder\s+REG_\w+\s+(.+)/i);
-      if (match) {
-        const folder = match[1].trim();
-        const exePath = path.join(folder, "app", "resources", "codex.exe");
-        if (fs.existsSync(exePath)) {
+/**
+ * Resolve Windows OpenAI Codex Desktop package via .NET Registry API inside
+ * PowerShell with explicit UTF-8 stdout encoding, avoiding GBK/OEM codepage
+ * corruption from `reg.exe` on non-English Windows installations.
+ */
+function resolveWindowsAppxCodex() {
+  const psScript = [
+    "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8",
+    "$root = 'HKCU:\\Software\\Classes\\Local Settings\\Software\\Microsoft\\Windows\\CurrentVersion\\AppModel\\Repository\\Packages'",
+    "if (-not (Test-Path -LiteralPath $root)) { exit 0 }",
+    "$pkgs = Get-ChildItem -LiteralPath $root -ErrorAction SilentlyContinue | Where-Object { $_.PSChildName -like 'OpenAI.Codex_*__2p2nqsd0c76g0' } | Sort-Object PSChildName -Descending",
+    "foreach ($pkg in $pkgs) {",
+    "  $folder = (Get-ItemProperty -LiteralPath $pkg.PSPath -Name PackageRootFolder -ErrorAction SilentlyContinue).PackageRootFolder",
+    "  if ($folder) {",
+    "    $exe = Join-Path $folder 'app\\resources\\codex.exe'",
+    "    if (Test-Path -LiteralPath $exe) { [Console]::Out.WriteLine($exe); exit 0 }",
+    "  }",
+    "}",
+  ].join("; ");
+
+  try {
+    const out = execFileSync(
+      "powershell.exe",
+      ["-NoProfile", "-NonInteractive", "-Command", psScript],
+      {
+        encoding: "utf8",
+        windowsHide: true,
+        timeout: 8000,
+        stdio: ["ignore", "pipe", "ignore"],
+      }
+    );
+    const exePath = out
+      .split(/\r?\n/)
+      .map((l) => l.trim())
+      .find(Boolean);
+    if (exePath && fs.existsSync(exePath)) {
+      return {
+        command: exePath,
+        prefixArgs: [],
+        via: "windows-appx-registry",
+      };
+    }
+  } catch {
+    // Fall through to pure PATH inspection.
+  }
+  return null;
+}
+
+/**
+ * Traverse `process.env.PATH` directly in Node.js (native UTF-16 -> UTF-8)
+ * instead of spawning `where.exe` (which suffers OEM/GBK codepage corruption).
+ * On Windows, strictly resolves real `.exe` binaries and refuses `.cmd`/`.bat`
+ * wrappers to eliminate cmd.exe metacharacter injection.
+ */
+export function resolveFromPathPure(envPath = process.env.PATH || "", platform = process.platform) {
+  const dirs = envPath
+    .split(platform === "win32" ? ";" : ":")
+    .map((d) => d.trim().replace(/^"(.*)"$/, "$1"))
+    .filter(Boolean);
+
+  if (platform === "win32") {
+    let foundBlockedWrapper = null;
+    for (const dir of dirs) {
+      const exeCandidate = path.join(dir, "codex.exe");
+      try {
+        if (fs.existsSync(exeCandidate) && fs.statSync(exeCandidate).isFile()) {
           return {
-            command: exePath,
-            via: "windows-appx-registry",
-            needsCmdShell: false,
+            command: exeCandidate,
+            prefixArgs: [],
+            via: "path-exe",
           };
         }
+      } catch {
+        // Ignore unreadable PATH directory.
+      }
+      if (!foundBlockedWrapper) {
+        for (const ext of [".cmd", ".bat"]) {
+          const wrapper = path.join(dir, `codex${ext}`);
+          try {
+            if (fs.existsSync(wrapper) && fs.statSync(wrapper).isFile()) {
+              foundBlockedWrapper = wrapper;
+              break;
+            }
+          } catch {
+            // Ignore.
+          }
+        }
+      }
+    }
+    return { blockedWrapper: foundBlockedWrapper };
+  }
+
+  for (const dir of dirs) {
+    const candidate = path.join(dir, "codex");
+    try {
+      fs.accessSync(candidate, fs.constants.X_OK);
+      if (fs.statSync(candidate).isFile()) {
+        return { command: candidate, prefixArgs: [], via: "path" };
       }
     } catch {
-      // Try next matching package key.
+      // Try next PATH entry.
     }
   }
   return null;
 }
 
-function resolveFromPath() {
-  if (process.platform === "win32") {
-    try {
-      const out = execFileSync("where.exe", ["codex"], {
-        encoding: "utf8",
-        windowsHide: true,
-        stdio: ["ignore", "pipe", "ignore"],
-      });
-      const candidates = out
-        .split(/\r?\n/)
-        .map((line) => line.trim())
-        .filter(Boolean);
-      const exe = candidates.find((p) => /\.exe$/i.test(p));
-      if (exe) {
-        return { command: exe, via: "path-exe", needsCmdShell: false };
-      }
-      const cmd = candidates.find((p) => /\.(cmd|bat)$/i.test(p));
-      if (cmd) {
-        return { command: cmd, via: "path-cmd", needsCmdShell: true };
-      }
-      if (candidates.length > 0) {
-        return { command: candidates[0], via: "path", needsCmdShell: false };
-      }
-    } catch {
-      return null;
-    }
-    return null;
-  }
-  return { command: "codex", via: "path", needsCmdShell: false };
-}
-
 export function resolveCodexBinary({ forceRefresh = false } = {}) {
   if (cachedResolution && !forceRefresh) {
-    if (
-      cachedResolution.via === "path" ||
-      fs.existsSync(cachedResolution.command)
-    ) {
+    if (fs.existsSync(cachedResolution.command)) {
       return cachedResolution;
     }
   }
 
   const envBin = process.env.CODEX_BIN?.trim();
   if (envBin) {
-    const needsCmdShell =
-      process.platform === "win32" && /\.(cmd|bat)$/i.test(envBin);
-    cachedResolution = { command: envBin, via: "env:CODEX_BIN", needsCmdShell };
+    if (process.platform === "win32" && WINDOWS_SHELL_SCRIPT_REGEX.test(envBin)) {
+      throw new Error(
+        `Refusing to execute shell wrapper "${envBin}" from CODEX_BIN on Windows to prevent cmd.exe argument injection. Point CODEX_BIN to the real codex.exe binary (or unset CODEX_BIN for automatic discovery).`
+      );
+    }
+    const looksLikePath = path.isAbsolute(envBin) || /[\\/]/.test(envBin);
+    const resolvedEnv = looksLikePath ? path.resolve(envBin) : envBin;
+    if (looksLikePath && !fs.existsSync(resolvedEnv)) {
+      throw new Error(`CODEX_BIN does not exist: ${resolvedEnv}`);
+    }
+    cachedResolution = {
+      command: resolvedEnv,
+      prefixArgs: [],
+      via: "env:CODEX_BIN",
+    };
     return cachedResolution;
   }
 
@@ -148,10 +241,16 @@ export function resolveCodexBinary({ forceRefresh = false } = {}) {
     }
   }
 
-  const fromPath = resolveFromPath();
-  if (fromPath) {
+  const fromPath = resolveFromPathPure();
+  if (fromPath && fromPath.command) {
     cachedResolution = fromPath;
     return cachedResolution;
+  }
+
+  if (fromPath && fromPath.blockedWrapper) {
+    throw new Error(
+      `Only a Windows batch wrapper (${fromPath.blockedWrapper}) was found on PATH and no real codex.exe could be resolved. For security, codex-bridge refuses to pass dynamic arguments through cmd.exe. Install the OpenAI Codex Windows app or set CODEX_BIN to the real codex.exe path.`
+    );
   }
 
   throw new Error(
@@ -166,6 +265,9 @@ export function validateWorkingDirectory(cwd) {
   if (typeof cwd !== "string") {
     throw new Error("cwd must be a string path.");
   }
+  if (cwd.includes("\0")) {
+    throw new Error("cwd contains disallowed NUL byte.");
+  }
   const resolved = path.resolve(cwd);
   let stat;
   try {
@@ -177,6 +279,18 @@ export function validateWorkingDirectory(cwd) {
     throw new Error(`Working directory is not a directory: ${resolved}`);
   }
   return resolved;
+}
+
+function appendValidatedImages(args, images) {
+  if (!Array.isArray(images)) return;
+  for (const img of images) {
+    if (typeof img === "string" && img.trim()) {
+      if (img.includes("\0")) {
+        throw new Error("Image path contains disallowed NUL byte.");
+      }
+      args.push("-i", path.resolve(img.trim()));
+    }
+  }
 }
 
 export function buildAskArgs(params, outputLastMessageFile) {
@@ -211,7 +325,7 @@ export function buildAskArgs(params, outputLastMessageFile) {
   }
 
   if (params.model) {
-    args.push("-m", String(params.model));
+    args.push("-m", validateSafeFlagValue(params.model, "model"));
   }
 
   if (params.effort) {
@@ -232,17 +346,14 @@ export function buildAskArgs(params, outputLastMessageFile) {
     args.push("--web-search", params.web_search);
   }
 
-  if (Array.isArray(params.images)) {
-    for (const img of params.images) {
-      if (typeof img === "string" && img.trim()) {
-        args.push("-i", img.trim());
-      }
-    }
-  }
+  appendValidatedImages(args, params.images);
 
   if (Array.isArray(params.add_dirs)) {
     for (const dir of params.add_dirs) {
       if (typeof dir === "string" && dir.trim()) {
+        if (dir.includes("\0")) {
+          throw new Error("add_dirs entry contains disallowed NUL byte.");
+        }
         args.push("--add-dir", path.resolve(dir.trim()));
       }
     }
@@ -256,16 +367,13 @@ export function buildAskArgs(params, outputLastMessageFile) {
     args.push("--skip-git-repo-check");
   }
 
-  // Read prompt from stdin to avoid shell/argument-length/Unicode escaping pitfalls.
+  // Read prompt from stdin to avoid command-line length & escaping pitfalls.
   args.push("-");
   return args;
 }
 
 export function buildReplyArgs(params, outputLastMessageFile) {
-  const threadId = typeof params.thread_id === "string" ? params.thread_id.trim() : "";
-  if (!threadId) {
-    throw new Error("thread_id is required for codex_reply.");
-  }
+  const safeThreadId = validateThreadId(params.thread_id);
 
   const approvalMode = params.approval_mode ?? "never";
   if (!VALID_APPROVAL_MODES.has(approvalMode)) {
@@ -287,7 +395,7 @@ export function buildReplyArgs(params, outputLastMessageFile) {
   }
 
   if (params.model) {
-    args.push("-m", String(params.model));
+    args.push("-m", validateSafeFlagValue(params.model, "model"));
   }
 
   if (params.effort) {
@@ -308,37 +416,36 @@ export function buildReplyArgs(params, outputLastMessageFile) {
     args.push("--web-search", params.web_search);
   }
 
-  if (Array.isArray(params.images)) {
-    for (const img of params.images) {
-      if (typeof img === "string" && img.trim()) {
-        args.push("-i", img.trim());
-      }
-    }
-  }
+  appendValidatedImages(args, params.images);
 
   if (params.skip_git_repo_check !== false) {
     args.push("--skip-git-repo-check");
   }
 
-  if (threadId === "--last" || threadId === "last") {
-    args.push("--last");
-  } else {
-    args.push(threadId);
-  }
-
-  args.push("-");
+  args.push(safeThreadId, "-");
   return args;
 }
 
 export function buildGitReviewArgs(params, outputLastMessageFile) {
-  const args = ["exec", "review", "--json", "-c", 'approval_policy="never"'];
+  // Explicitly enforce read-only sandbox at BOTH exec CLI level and config level.
+  const args = [
+    "exec",
+    "-s",
+    "read-only",
+    "review",
+    "--json",
+    "-c",
+    'approval_policy="never"',
+    "-c",
+    'sandbox_mode="read-only"',
+  ];
 
   if (outputLastMessageFile) {
     args.push("-o", outputLastMessageFile);
   }
 
   if (params.model) {
-    args.push("-m", String(params.model));
+    args.push("-m", validateSafeFlagValue(params.model, "model"));
   }
 
   if (params.effort) {
@@ -353,11 +460,11 @@ export function buildGitReviewArgs(params, outputLastMessageFile) {
   if (params.uncommitted) {
     args.push("--uncommitted");
   } else if (params.base) {
-    args.push("--base", String(params.base));
+    args.push("--base", validateSafeFlagValue(params.base, "base"));
   } else if (params.commit) {
-    args.push("--commit", String(params.commit));
+    args.push("--commit", validateSafeFlagValue(params.commit, "commit"));
     if (params.title) {
-      args.push("--title", String(params.title));
+      args.push("--title", validateSafeFlagValue(params.title, "title"));
     }
   }
 
@@ -376,6 +483,10 @@ export function createJsonlAccumulator() {
   return {
     threadId: null,
     agentMessages: [],
+    agentMessageChars: 0,
+    agentMessageTruncated: false,
+    metadataChars: 0,
+    hadFailure: false,
     commandsRun: [],
     filesChanged: [],
     errors: [],
@@ -385,13 +496,34 @@ export function createJsonlAccumulator() {
   };
 }
 
+function truncateField(value, maxChars) {
+  const s = typeof value === "string" ? value : String(value ?? "");
+  return s.length > maxChars ? `${s.slice(0, maxChars)}...[truncated]` : s;
+}
+
+function appendErrorBounded(acc, msg) {
+  acc.hadFailure = true;
+  if (!msg) return;
+  const clean = truncateField(msg, LIMITS.MAX_ERROR_CHARS);
+  if (acc.errors.includes(clean)) return;
+  // Errors use their own dedicated slot cap, independent of command/file metadata budget.
+  if (acc.errors.length < LIMITS.MAX_ERRORS_RECORDED) {
+    acc.errors.push(clean);
+  }
+}
+
 export function consumeJsonlLine(acc, rawLine) {
   const line = rawLine.trim();
   if (!line) return;
 
   if (!line.startsWith("{")) {
-    if (acc.rawStdoutLines.length < MAX_RAW_STDOUT_LINES) {
-      acc.rawStdoutLines.push(stripAnsi(line));
+    if (acc.rawStdoutLines.length < LIMITS.MAX_RAW_STDOUT_LINES) {
+      const clean = stripAnsi(line);
+      acc.rawStdoutLines.push(
+        clean.length > LIMITS.MAX_RAW_LINE_CHARS
+          ? `${clean.slice(0, LIMITS.MAX_RAW_LINE_CHARS)}...[truncated]`
+          : clean
+      );
     }
     return;
   }
@@ -400,8 +532,13 @@ export function consumeJsonlLine(acc, rawLine) {
   try {
     ev = JSON.parse(line);
   } catch {
-    if (acc.rawStdoutLines.length < MAX_RAW_STDOUT_LINES) {
-      acc.rawStdoutLines.push(stripAnsi(line));
+    if (acc.rawStdoutLines.length < LIMITS.MAX_RAW_STDOUT_LINES) {
+      const clean = stripAnsi(line);
+      acc.rawStdoutLines.push(
+        clean.length > LIMITS.MAX_RAW_LINE_CHARS
+          ? `${clean.slice(0, LIMITS.MAX_RAW_LINE_CHARS)}...[truncated]`
+          : clean
+      );
     }
     return;
   }
@@ -422,73 +559,229 @@ export function consumeJsonlLine(acc, rawLine) {
     const msg =
       ev.error?.message ||
       (typeof ev.error === "string" ? ev.error : JSON.stringify(ev.error || ev));
-    if (msg && !acc.errors.includes(msg)) {
-      acc.errors.push(msg);
-    }
+    appendErrorBounded(acc, msg);
     return;
   }
 
   if (ev.type === "error" && typeof ev.message === "string") {
-    if (!acc.errors.includes(ev.message)) {
-      acc.errors.push(ev.message);
-    }
+    appendErrorBounded(acc, ev.message);
     return;
   }
 
   if (ev.type === "item.completed" && ev.item && typeof ev.item === "object") {
     const item = ev.item;
     if (item.type === "agent_message" && typeof item.text === "string") {
-      acc.agentMessages.push(item.text);
+      const remaining = LIMITS.MAX_AGENT_MESSAGE_CHARS - acc.agentMessageChars;
+      if (remaining > 0) {
+        if (item.text.length <= remaining) {
+          acc.agentMessages.push(item.text);
+          acc.agentMessageChars += item.text.length;
+        } else {
+          acc.agentMessages.push(
+            `${item.text.slice(0, remaining)}\n...[output truncated]`
+          );
+          acc.agentMessageChars = LIMITS.MAX_AGENT_MESSAGE_CHARS;
+          acc.agentMessageTruncated = true;
+        }
+      } else {
+        acc.agentMessageTruncated = true;
+      }
     } else if (item.type === "command_execution") {
-      acc.commandsRun.push({
-        command: item.command || "",
-        exit_code: item.exit_code ?? null,
-        status: item.status || "completed",
-      });
+      if (acc.commandsRun.length < LIMITS.MAX_COMMANDS_RECORDED) {
+        const cmd = truncateField(item.command || "", LIMITS.MAX_COMMAND_CHARS);
+        if (acc.metadataChars + cmd.length <= LIMITS.MAX_METADATA_TOTAL_CHARS) {
+          acc.commandsRun.push({
+            command: cmd,
+            exit_code: item.exit_code ?? null,
+            status: truncateField(item.status || "completed", 64),
+          });
+          acc.metadataChars += cmd.length;
+        }
+      }
     } else if (item.type === "file_change" && Array.isArray(item.changes)) {
       for (const ch of item.changes) {
-        if (ch?.path) {
-          acc.filesChanged.push(`${ch.kind || "modified"}: ${ch.path}`);
+        if (ch?.path && acc.filesChanged.length < LIMITS.MAX_FILES_RECORDED) {
+          const entry = truncateField(
+            `${ch.kind || "modified"}: ${ch.path}`,
+            LIMITS.MAX_FILE_PATH_CHARS
+          );
+          if (acc.metadataChars + entry.length <= LIMITS.MAX_METADATA_TOTAL_CHARS) {
+            acc.filesChanged.push(entry);
+            acc.metadataChars += entry.length;
+          }
         }
       }
     } else if (item.type === "error" && typeof item.message === "string") {
-      if (!acc.errors.includes(item.message)) {
-        acc.errors.push(item.message);
-      }
+      appendErrorBounded(acc, item.message);
     }
   }
 }
 
-function killProcessTree(child) {
-  if (!child || child.exitCode !== null || child.killed) return;
+function killWindowsOrphanedDescendants(parentPid, startedAtMs, exitedAtMs) {
+  if (!Number.isInteger(parentPid) || parentPid <= 0) return;
+  // Fail-closed: require a known bounded parent lifetime [startedAtMs, exitedAtMs]
+  // so an unrelated process reusing parentPid later can NEVER be targeted.
+  if (!Number.isFinite(startedAtMs) || !Number.isFinite(exitedAtMs)) return;
+
+  const minEpochMs = Math.max(0, startedAtMs - 1500);
+  const maxDirectEpochMs = exitedAtMs + 1500;
+  const psScript = [
+    `$rootPid = ${parentPid}`,
+    `$minTime = [DateTimeOffset]::FromUnixTimeMilliseconds(${minEpochMs}).UtcDateTime`,
+    `$maxDirectTime = [DateTimeOffset]::FromUnixTimeMilliseconds(${maxDirectEpochMs}).UtcDateTime`,
+    "$procs = Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Select-Object ProcessId, ParentProcessId, CreationDate",
+    // If rootPid is currently alive again with a newer CreationDate, it was reused: abort safely.
+    "$reused = $procs | Where-Object { $_.ProcessId -eq $rootPid -and $_.CreationDate -and $_.CreationDate.ToUniversalTime() -gt $maxDirectTime }",
+    "if ($reused) { exit 0 }",
+    "$matched = @{}",
+    "$frontier = New-Object 'System.Collections.Generic.Queue[object]'",
+    // Direct children of rootPid MUST have CreationDate strictly inside [minTime, maxDirectTime] (fail-closed if null).
+    "foreach ($p in $procs) {",
+    "  if ($p.ParentProcessId -eq $rootPid -and $p.CreationDate) {",
+    "    $ct = $p.CreationDate.ToUniversalTime()",
+    "    if ($ct -ge $minTime -and $ct -le $maxDirectTime) {",
+    "      $pidInt = [int]$p.ProcessId",
+    "      if (-not $matched.ContainsKey($pidInt)) {",
+    "        $matched[$pidInt] = $ct",
+    "        $frontier.Enqueue([pscustomobject]@{ Pid = $pidInt; Created = $ct })",
+    "      }",
+    "    }",
+    "  }",
+    "}",
+    // Transitive descendants must have non-null CreationDate >= their matched parent's CreationDate.
+    "while ($frontier.Count -gt 0) {",
+    "  $cur = $frontier.Dequeue()",
+    "  foreach ($p in $procs) {",
+    "    if ($p.ParentProcessId -eq $cur.Pid -and $p.CreationDate) {",
+    "      $ct = $p.CreationDate.ToUniversalTime()",
+    "      $pidInt = [int]$p.ProcessId",
+    "      if ($ct -ge $cur.Created -and -not $matched.ContainsKey($pidInt)) {",
+    "        $matched[$pidInt] = $ct",
+    "        $frontier.Enqueue([pscustomobject]@{ Pid = $pidInt; Created = $ct })",
+    "      }",
+    "    }",
+    "  }",
+    "}",
+    // Re-verify ProcessId + exact CreationDate right before terminating each matched process.
+    "foreach ($kv in $matched.GetEnumerator()) {",
+    "  $live = Get-CimInstance Win32_Process -Filter \"ProcessId = $($kv.Key)\" -ErrorAction SilentlyContinue",
+    "  if ($live -and $live.CreationDate -and $live.CreationDate.ToUniversalTime() -eq $kv.Value) {",
+    "    Invoke-CimMethod -InputObject $live -MethodName Terminate -ErrorAction SilentlyContinue | Out-Null",
+    "  }",
+    "}",
+  ].join("; ");
+
   try {
-    child.kill("SIGTERM");
+    execFileSync(
+      "powershell.exe",
+      ["-NoProfile", "-NonInteractive", "-Command", psScript],
+      { windowsHide: true, timeout: 6000, stdio: "ignore" }
+    );
   } catch {
-    // Ignore kill race.
+    // Best-effort orphan sweep.
   }
+}
+
+/**
+ * Terminate a child and its entire descendant tree — even when the direct child
+ * has already exited early while orphaned descendants still hold stdio pipes.
+ */
+export function killProcessTree(child, startedAtMs = null) {
+  if (!child) return;
 
   if (process.platform === "win32" && child.pid) {
-    const timer = setTimeout(() => {
+    if (child.exitCode === null) {
+      try {
+        execFileSync(
+          "taskkill.exe",
+          ["/PID", String(child.pid), "/T", "/F"],
+          {
+            windowsHide: true,
+            timeout: 5000,
+            stdio: "ignore",
+          }
+        );
+      } catch {
+        // Parent may have just exited; sweep any orphaned descendants below.
+      }
       if (child.exitCode === null) {
         try {
-          execFileSync("taskkill.exe", ["/PID", String(child.pid), "/T", "/F"], {
-            windowsHide: true,
-            stdio: "ignore",
-          });
+          child.kill("SIGKILL");
         } catch {
-          // Process already exited.
+          // Ignore kill race.
         }
       }
-    }, 2500);
-    timer.unref?.();
+    }
+    // Sweep orphaned descendants ONLY within the verified parent lifetime window.
+    if (child.exitCode !== null && child._bridgeExitedAt) {
+      killWindowsOrphanedDescendants(
+        child.pid,
+        startedAtMs ?? child._bridgeStartedAt,
+        child._bridgeExitedAt
+      );
+    }
+    return;
+  }
+
+  // POSIX: kill negative PID process group even if direct leader exited early.
+  if (child.pid) {
+    try {
+      process.kill(-child.pid, "SIGTERM");
+    } catch {
+      if (child.exitCode === null) {
+        try {
+          child.kill("SIGTERM");
+        } catch {
+          // Ignore.
+        }
+      }
+    }
+    const forceTimer = setTimeout(() => {
+      try {
+        process.kill(-child.pid, "SIGKILL");
+      } catch {
+        if (child.exitCode === null) {
+          try {
+            child.kill("SIGKILL");
+          } catch {
+            // Ignore.
+          }
+        }
+      }
+    }, 2000);
+    forceTimer.unref?.();
   }
 }
 
 export function killAllActiveChildren() {
   for (const child of activeChildren) {
-    killProcessTree(child);
+    killProcessTree(child, child._bridgeStartedAt);
   }
   activeChildren.clear();
+}
+
+export function readFileBoundedUtf8(filePath, maxBytes = LIMITS.MAX_LAST_MESSAGE_FILE_BYTES) {
+  if (!filePath || !fs.existsSync(filePath)) return "";
+  let fd;
+  try {
+    fd = fs.openSync(filePath, "r");
+    const buf = Buffer.allocUnsafe(maxBytes + 1);
+    const bytesRead = fs.readSync(fd, buf, 0, maxBytes + 1, 0);
+    if (bytesRead <= 0) return "";
+    const truncated = bytesRead > maxBytes;
+    const text = buf.subarray(0, Math.min(bytesRead, maxBytes)).toString("utf8").trim();
+    return truncated ? `${text}\n...[output truncated]` : text;
+  } catch {
+    return "";
+  } finally {
+    if (fd !== undefined) {
+      try {
+        fs.closeSync(fd);
+      } catch {
+        // Ignore close error.
+      }
+    }
+  }
 }
 
 function spawnCodexProcess(binary, args, { cwd, env }) {
@@ -500,19 +793,13 @@ function spawnCodexProcess(binary, args, { cwd, env }) {
     ...env,
   };
 
-  if (binary.needsCmdShell && process.platform === "win32") {
-    return spawn("cmd.exe", ["/d", "/s", "/c", binary.command, ...args], {
-      cwd,
-      env: spawnEnv,
-      windowsHide: true,
-      stdio: ["pipe", "pipe", "pipe"],
-    });
-  }
+  const fullArgs = [...(binary.prefixArgs || []), ...args];
 
-  return spawn(binary.command, args, {
+  return spawn(binary.command, fullArgs, {
     cwd,
     env: spawnEnv,
     shell: false,
+    detached: process.platform !== "win32",
     windowsHide: true,
     stdio: ["pipe", "pipe", "pipe"],
   });
@@ -525,75 +812,70 @@ export async function runCodexJsonl({
   timeoutSec,
   outputLastMessageFile = null,
   binaryOverride = null,
+  signal = null,
 }) {
   const startedAt = Date.now();
   const timeoutMs = clampTimeoutMs(timeoutSec);
   const workingDir = validateWorkingDirectory(cwd);
   let binary = binaryOverride || resolveCodexBinary();
 
+  if (signal?.aborted) {
+    return {
+      ok: false,
+      timedOut: false,
+      cancelled: true,
+      exitCode: null,
+      signal: null,
+      durationMs: 0,
+      threadId: null,
+      message: "",
+      commandsRun: [],
+      filesChanged: [],
+      usage: null,
+      errors: ["Request was cancelled before execution started."],
+      stderr: "",
+      binaryUsed: binary.command,
+    };
+  }
+
   const executeOnce = (bin) =>
     new Promise((resolve, reject) => {
       const child = spawnCodexProcess(bin, args, { cwd: workingDir });
+      child._bridgeStartedAt = startedAt;
+      child.once("exit", () => {
+        child._bridgeExitedAt = Date.now();
+      });
       activeChildren.add(child);
 
       const acc = createJsonlAccumulator();
       const stdoutDecoder = new StringDecoder("utf8");
       const stderrDecoder = new StringDecoder("utf8");
       let stdoutBuf = "";
+      let skippingOversizedLine = false;
       let stderrText = "";
       let timedOut = false;
+      let cancelled = false;
+      let settled = false;
+      let settleGraceTimer = null;
 
-      const timer = setTimeout(() => {
-        timedOut = true;
-        killProcessTree(child);
-      }, timeoutMs);
-      timer.unref?.();
-
-      child.stdout.on("data", (chunk) => {
-        stdoutBuf += stdoutDecoder.write(chunk);
-        let nlIdx;
-        while ((nlIdx = stdoutBuf.indexOf("\n")) !== -1) {
-          const line = stdoutBuf.slice(0, nlIdx);
-          stdoutBuf = stdoutBuf.slice(nlIdx + 1);
-          consumeJsonlLine(acc, line);
-        }
-      });
-
-      child.stderr.on("data", (chunk) => {
-        if (stderrText.length < MAX_STDERR_BYTES) {
-          stderrText += stderrDecoder.write(chunk);
-          if (stderrText.length > MAX_STDERR_BYTES) {
-            stderrText = `${stderrText.slice(0, MAX_STDERR_BYTES)}\n...[stderr truncated]`;
-          }
-        }
-      });
-
-      child.on("error", (err) => {
+      const finish = (code, exitSignal) => {
+        if (settled) return;
+        settled = true;
         clearTimeout(timer);
-        activeChildren.delete(child);
-        reject(err);
-      });
-
-      child.on("close", (code, signal) => {
-        clearTimeout(timer);
+        if (settleGraceTimer) clearTimeout(settleGraceTimer);
+        if (signal) signal.removeEventListener("abort", onAbort);
         activeChildren.delete(child);
 
         stdoutBuf += stdoutDecoder.end();
-        if (stdoutBuf.trim()) {
+        if (!skippingOversizedLine && stdoutBuf.trim()) {
           consumeJsonlLine(acc, stdoutBuf);
         }
         stderrText += stderrDecoder.end();
 
-        let lastMessageFromFile = "";
-        if (outputLastMessageFile && fs.existsSync(outputLastMessageFile)) {
-          try {
-            lastMessageFromFile = fs
-              .readFileSync(outputLastMessageFile, "utf8")
-              .trim();
-          } catch {
-            // Fall back to parsed JSONL agent_message events.
-          }
-        }
+        const lastMessageFromFile = readFileBoundedUtf8(
+          outputLastMessageFile,
+          LIMITS.MAX_LAST_MESSAGE_FILE_BYTES
+        );
 
         const finalMessage =
           lastMessageFromFile ||
@@ -601,10 +883,16 @@ export async function runCodexJsonl({
           acc.rawStdoutLines.join("\n").trim();
 
         resolve({
-          ok: !timedOut && code === 0 && acc.errors.length === 0,
+          ok:
+            !timedOut &&
+            !cancelled &&
+            code === 0 &&
+            !acc.hadFailure &&
+            acc.errors.length === 0,
           timedOut,
+          cancelled,
           exitCode: code,
-          signal,
+          signal: exitSignal,
           durationMs: Date.now() - startedAt,
           threadId: acc.threadId,
           message: finalMessage,
@@ -615,6 +903,100 @@ export async function runCodexJsonl({
           stderr: stripAnsi(stderrText).trim(),
           binaryUsed: bin.command,
         });
+      };
+
+      const terminateAndEnsureSettle = (reason) => {
+        if (reason === "timeout") timedOut = true;
+        if (reason === "cancel") cancelled = true;
+        killProcessTree(child, startedAt);
+
+        // Guard against any lingering descendant holding stdio pipes open.
+        if (!settleGraceTimer) {
+          settleGraceTimer = setTimeout(() => {
+            try {
+              child.stdin?.destroy();
+              child.stdout?.destroy();
+              child.stderr?.destroy();
+            } catch {
+              // Ignore stream destroy errors.
+            }
+            finish(child.exitCode, child.signalCode);
+          }, LIMITS.KILL_SETTLE_GRACE_MS);
+          settleGraceTimer.unref?.();
+        }
+      };
+
+      const timer = setTimeout(() => {
+        terminateAndEnsureSettle("timeout");
+      }, timeoutMs);
+      timer.unref?.();
+
+      const onAbort = () => {
+        terminateAndEnsureSettle("cancel");
+      };
+      if (signal) {
+        signal.addEventListener("abort", onAbort, { once: true });
+      }
+
+      child.stdout.on("data", (chunk) => {
+        const text = stdoutDecoder.write(chunk);
+        let offset = 0;
+        while (offset < text.length) {
+          const nlIdx = text.indexOf("\n", offset);
+          if (nlIdx === -1) {
+            if (!skippingOversizedLine) {
+              stdoutBuf += text.slice(offset);
+              if (Buffer.byteLength(stdoutBuf, "utf8") > LIMITS.MAX_JSONL_LINE_BYTES) {
+                stdoutBuf = "";
+                skippingOversizedLine = true;
+                appendErrorBounded(
+                  acc,
+                  "Skipped oversized Codex stdout line exceeding 2 MiB limit."
+                );
+              }
+            }
+            break;
+          }
+          const segment = text.slice(offset, nlIdx);
+          offset = nlIdx + 1;
+          if (skippingOversizedLine) {
+            skippingOversizedLine = false;
+            continue;
+          }
+          const fullLine = stdoutBuf + segment;
+          stdoutBuf = "";
+          if (Buffer.byteLength(fullLine, "utf8") > LIMITS.MAX_JSONL_LINE_BYTES) {
+            appendErrorBounded(
+              acc,
+              "Skipped oversized Codex stdout line exceeding 2 MiB limit."
+            );
+            continue;
+          }
+          consumeJsonlLine(acc, fullLine);
+        }
+      });
+
+      child.stderr.on("data", (chunk) => {
+        if (stderrText.length < LIMITS.MAX_STDERR_BYTES) {
+          stderrText += stderrDecoder.write(chunk);
+          if (stderrText.length > LIMITS.MAX_STDERR_BYTES) {
+            stderrText = `${stderrText.slice(0, LIMITS.MAX_STDERR_BYTES)}\n...[stderr truncated]`;
+          }
+        }
+      });
+
+      child.on("error", (err) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        if (settleGraceTimer) clearTimeout(settleGraceTimer);
+        if (signal) signal.removeEventListener("abort", onAbort);
+        activeChildren.delete(child);
+        reject(err);
+      });
+
+      child.on("close", (code, exitSignal) => {
+        finish(code, exitSignal);
       });
 
       // Avoid unhandled EPIPE if child exits before consuming stdin.
@@ -636,54 +1018,110 @@ export async function runCodexJsonl({
   }
 }
 
-export async function runCodexPlain({ args, cwd, timeoutSec = 30 }) {
+export async function runCodexPlain({
+  args,
+  cwd,
+  timeoutSec = 30,
+  binaryOverride = null,
+  signal = null,
+}) {
   const startedAt = Date.now();
   const timeoutMs = clampTimeoutMs(timeoutSec);
   const workingDir = validateWorkingDirectory(cwd);
-  const binary = resolveCodexBinary();
+  const binary = binaryOverride || resolveCodexBinary();
+
+  if (signal?.aborted) {
+    return {
+      ok: false,
+      timedOut: false,
+      cancelled: true,
+      exitCode: null,
+      durationMs: 0,
+      stdout: "",
+      stderr: "Cancelled.",
+      binary,
+    };
+  }
 
   return await new Promise((resolve, reject) => {
     const child = spawnCodexProcess(binary, args, { cwd: workingDir });
+    child._bridgeStartedAt = startedAt;
+    child.once("exit", () => {
+      child._bridgeExitedAt = Date.now();
+    });
     activeChildren.add(child);
 
     let stdout = "";
     let stderr = "";
     let timedOut = false;
+    let cancelled = false;
+    let settled = false;
+    let settleGraceTimer = null;
 
-    const timer = setTimeout(() => {
-      timedOut = true;
-      killProcessTree(child);
-    }, timeoutMs);
-    timer.unref?.();
-
-    child.stdout.setEncoding("utf8");
-    child.stderr.setEncoding("utf8");
-    child.stdout.on("data", (d) => {
-      if (stdout.length < MAX_STDERR_BYTES) stdout += d;
-    });
-    child.stderr.on("data", (d) => {
-      if (stderr.length < MAX_STDERR_BYTES) stderr += d;
-    });
-
-    child.on("error", (err) => {
+    const finish = (code) => {
+      if (settled) return;
+      settled = true;
       clearTimeout(timer);
-      activeChildren.delete(child);
-      reject(err);
-    });
-
-    child.on("close", (code) => {
-      clearTimeout(timer);
+      if (settleGraceTimer) clearTimeout(settleGraceTimer);
+      if (signal) signal.removeEventListener("abort", onAbort);
       activeChildren.delete(child);
       resolve({
-        ok: !timedOut && code === 0,
+        ok: !timedOut && !cancelled && code === 0,
         timedOut,
+        cancelled,
         exitCode: code,
         durationMs: Date.now() - startedAt,
         stdout: stripAnsi(stdout).trim(),
         stderr: stripAnsi(stderr).trim(),
         binary,
       });
+    };
+
+    const terminate = (reason) => {
+      if (reason === "timeout") timedOut = true;
+      if (reason === "cancel") cancelled = true;
+      killProcessTree(child, startedAt);
+      if (!settleGraceTimer) {
+        settleGraceTimer = setTimeout(() => {
+          try {
+            child.stdin?.destroy();
+            child.stdout?.destroy();
+            child.stderr?.destroy();
+          } catch {
+            // Ignore.
+          }
+          finish(child.exitCode);
+        }, LIMITS.KILL_SETTLE_GRACE_MS);
+        settleGraceTimer.unref?.();
+      }
+    };
+
+    const timer = setTimeout(() => terminate("timeout"), timeoutMs);
+    timer.unref?.();
+
+    const onAbort = () => terminate("cancel");
+    if (signal) signal.addEventListener("abort", onAbort, { once: true });
+
+    child.stdout.setEncoding("utf8");
+    child.stderr.setEncoding("utf8");
+    child.stdout.on("data", (d) => {
+      if (stdout.length < LIMITS.MAX_STDERR_BYTES) stdout += d;
     });
+    child.stderr.on("data", (d) => {
+      if (stderr.length < LIMITS.MAX_STDERR_BYTES) stderr += d;
+    });
+
+    child.on("error", (err) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (settleGraceTimer) clearTimeout(settleGraceTimer);
+      if (signal) signal.removeEventListener("abort", onAbort);
+      activeChildren.delete(child);
+      reject(err);
+    });
+
+    child.on("close", (code) => finish(code));
 
     child.stdin.on("error", () => {});
     child.stdin.end();
@@ -706,7 +1144,14 @@ export function safeUnlink(filePath) {
 
 export function formatCodexResult(result, meta = {}) {
   const lines = ["[codex_bridge]"];
-  lines.push(`status: ${result.ok ? "ok" : result.timedOut ? "timeout" : "error"}`);
+  const status = result.ok
+    ? "ok"
+    : result.cancelled
+      ? "cancelled"
+      : result.timedOut
+        ? "timeout"
+        : "error";
+  lines.push(`status: ${status}`);
   if (result.threadId) lines.push(`thread_id: ${result.threadId}`);
   if (meta.mode) lines.push(`mode: ${meta.mode}`);
   if (meta.sandbox) lines.push(`sandbox: ${meta.sandbox}`);
@@ -747,7 +1192,9 @@ export function formatCodexResult(result, meta = {}) {
     );
   }
 
-  if (result.timedOut) {
+  if (result.cancelled) {
+    sections.push("### Status\nRequest was cancelled by the MCP client.");
+  } else if (result.timedOut) {
     sections.push(
       "### Error\nCodex command timed out before finishing." +
         (result.threadId

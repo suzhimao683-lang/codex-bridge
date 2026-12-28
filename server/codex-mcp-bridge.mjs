@@ -1,5 +1,7 @@
 #!/usr/bin/env node
+import path from "node:path";
 import { StringDecoder } from "node:string_decoder";
+import { fileURLToPath } from "node:url";
 import {
   buildAskArgs,
   buildGitReviewArgs,
@@ -14,10 +16,18 @@ import {
   validateWorkingDirectory,
 } from "./codex-runner.mjs";
 
-const SERVER_INFO = {
+export const SERVER_INFO = Object.freeze({
   name: "codex-bridge",
-  version: "1.0.0",
-};
+  version: "1.1.0",
+});
+
+export const BRIDGE_LIMITS = Object.freeze({
+  MAX_FRAME_BYTES: 4 * 1024 * 1024, // 4 MiB per JSON-RPC line
+  MAX_BATCH_SIZE: 32,
+  DEFAULT_MAX_CONCURRENCY: 4,
+  MAX_CONCURRENCY_CAP: 8,
+  MAX_QUEUED_RUNS: 16,
+});
 
 const SUPPORTED_PROTOCOL_VERSIONS = new Set([
   "2024-11-05",
@@ -26,7 +36,7 @@ const SUPPORTED_PROTOCOL_VERSIONS = new Set([
   "2025-11-25",
 ]);
 
-const TOOLS = [
+export const TOOLS = [
   {
     name: "codex_health",
     description:
@@ -200,7 +210,7 @@ const TOOLS = [
   {
     name: "codex_review",
     description:
-      "Request an independent, read-only code review from OpenAI Codex. Supports both Git diff reviews (`uncommitted`, `base`, `commit` via `codex exec review`) and targeted file/custom reviews (via read-only `codex exec`, which also works outside Git repositories).",
+      "Request an independent, strictly read-only code review from OpenAI Codex. Supports both Git diff reviews (`uncommitted`, `base`, `commit` via read-only `codex exec -s read-only review`) and targeted file/custom reviews (via read-only `codex exec`, which also works outside Git repositories).",
     inputSchema: {
       type: "object",
       properties: {
@@ -269,403 +279,671 @@ const TOOLS = [
   },
 ];
 
-function sendMessage(msg) {
-  process.stdout.write(`${JSON.stringify(msg)}\n`);
+/**
+ * Bounded concurrency semaphore with AbortSignal-aware FIFO queue so callers
+ * cannot exhaust OS processes or memory with unbounded parallel tool calls.
+ */
+export class BoundedSemaphore {
+  constructor(maxConcurrent, maxQueued) {
+    this.maxConcurrent = maxConcurrent;
+    this.maxQueued = maxQueued;
+    this.active = 0;
+    this.queue = [];
+  }
+
+  acquire(signal) {
+    if (signal?.aborted) {
+      return Promise.reject(new Error("Request cancelled before acquiring slot."));
+    }
+    if (this.active < this.maxConcurrent) {
+      this.active += 1;
+      return Promise.resolve();
+    }
+    if (this.queue.length >= this.maxQueued) {
+      return Promise.reject(
+        new Error(
+          `Codex bridge overloaded: ${this.active} active and ${this.queue.length} queued requests (limits: concurrency=${this.maxConcurrent}, queue=${this.maxQueued}).`
+        )
+      );
+    }
+
+    return new Promise((resolve, reject) => {
+      const waiter = { resolve, reject, signal, onAbort: null };
+      if (signal) {
+        waiter.onAbort = () => {
+          const idx = this.queue.indexOf(waiter);
+          if (idx !== -1) {
+            this.queue.splice(idx, 1);
+            reject(new Error("Request cancelled while waiting in queue."));
+          }
+        };
+        signal.addEventListener("abort", waiter.onAbort, { once: true });
+      }
+      this.queue.push(waiter);
+    });
+  }
+
+  release() {
+    this.active = Math.max(0, this.active - 1);
+    while (this.active < this.maxConcurrent && this.queue.length > 0) {
+      const next = this.queue.shift();
+      if (next.signal && next.onAbort) {
+        next.signal.removeEventListener("abort", next.onAbort);
+      }
+      if (next.signal?.aborted) {
+        next.reject(new Error("Request cancelled while waiting in queue."));
+        continue;
+      }
+      this.active += 1;
+      next.resolve();
+      break;
+    }
+  }
 }
 
-function sendResult(id, result) {
-  sendMessage({ jsonrpc: "2.0", id, result });
+function getConfiguredMaxConcurrency() {
+  const raw = Number(process.env.CODEX_BRIDGE_MAX_CONCURRENCY);
+  if (Number.isInteger(raw) && raw >= 1) {
+    return Math.min(raw, BRIDGE_LIMITS.MAX_CONCURRENCY_CAP);
+  }
+  return BRIDGE_LIMITS.DEFAULT_MAX_CONCURRENCY;
 }
 
-function sendError(id, code, message, data) {
-  const err = { code, message };
-  if (data !== undefined) err.data = data;
-  sendMessage({ jsonrpc: "2.0", id, error: err });
+function isValidJsonRpcId(id) {
+  return (
+    typeof id === "string" ||
+    (typeof id === "number" && Number.isFinite(id))
+  );
 }
 
-async function handleCodexHealth(args) {
-  const binary = resolveCodexBinary({ forceRefresh: true });
-  const versionRes = await runCodexPlain({
-    args: ["--version"],
-    timeoutSec: 15,
-  });
-  const doctorArgs = args?.full ? ["doctor"] : ["doctor", "--summary"];
-  const doctorRes = await runCodexPlain({
-    args: doctorArgs,
-    timeoutSec: 30,
-  });
+export function createBridgeController({
+  writeLine,
+  runner = {
+    resolveCodexBinary,
+    runCodexJsonl,
+    runCodexPlain,
+  },
+  maxConcurrency = getConfiguredMaxConcurrency(),
+  maxQueued = BRIDGE_LIMITS.MAX_QUEUED_RUNS,
+} = {}) {
+  const semaphore = new BoundedSemaphore(maxConcurrency, maxQueued);
+  const inFlight = new Map(); // raw id (number | string) -> { controller, cancelled }
 
-  const lines = [
-    "[codex_bridge:health]",
-    `binary: ${binary.command}`,
-    `resolved_via: ${binary.via}`,
-    `version: ${versionRes.stdout || versionRes.stderr || "unknown"}`,
-    `doctor_exit_code: ${doctorRes.exitCode}`,
-    "",
-    doctorRes.stdout || doctorRes.stderr || "(no doctor output)",
-  ];
-
-  return {
-    content: [{ type: "text", text: lines.join("\n") }],
-    isError: !versionRes.ok,
+  const sendMessage = (msg) => writeLine(`${JSON.stringify(msg)}\n`);
+  const sendResult = (id, result) => sendMessage({ jsonrpc: "2.0", id, result });
+  const sendError = (id, code, message, data) => {
+    const err = { code, message };
+    if (data !== undefined) err.data = data;
+    sendMessage({ jsonrpc: "2.0", id, error: err });
   };
-}
 
-async function handleCodexAsk(args) {
-  const prompt = typeof args?.prompt === "string" ? args.prompt.trim() : "";
-  if (!prompt) {
-    return {
-      content: [{ type: "text", text: "Error: `prompt` must be a non-empty string." }],
-      isError: true,
-    };
+  async function withSlot(signal, fn) {
+    await semaphore.acquire(signal);
+    try {
+      return await fn();
+    } finally {
+      semaphore.release();
+    }
   }
 
-  const workingDir = validateWorkingDirectory(args.cwd);
-  const outFile = createTempOutputFile();
-  try {
+  async function handleCodexHealth(args, signal) {
+    return await withSlot(signal, async () => {
+      const binary = runner.resolveCodexBinary({ forceRefresh: true });
+      const versionRes = await runner.runCodexPlain({
+        args: ["--version"],
+        timeoutSec: 15,
+        signal,
+      });
+      if (signal?.aborted) {
+        return { content: [{ type: "text", text: "Cancelled." }], isError: true };
+      }
+      const doctorArgs = args?.full ? ["doctor"] : ["doctor", "--summary"];
+      const doctorRes = await runner.runCodexPlain({
+        args: doctorArgs,
+        timeoutSec: 30,
+        signal,
+      });
+
+      const lines = [
+        "[codex_bridge:health]",
+        `binary: ${binary.command}`,
+        `resolved_via: ${binary.via}`,
+        `version: ${versionRes.stdout || versionRes.stderr || "unknown"}`,
+        `doctor_exit_code: ${doctorRes.exitCode}`,
+        "",
+        doctorRes.stdout || doctorRes.stderr || "(no doctor output)",
+      ];
+
+      return {
+        content: [{ type: "text", text: lines.join("\n") }],
+        isError: !versionRes.ok,
+      };
+    });
+  }
+
+  async function handleCodexAsk(args, signal) {
+    const prompt = typeof args?.prompt === "string" ? args.prompt.trim() : "";
+    if (!prompt) {
+      return {
+        content: [
+          { type: "text", text: "Error: `prompt` must be a non-empty string." },
+        ],
+        isError: true,
+      };
+    }
+
+    const workingDir = validateWorkingDirectory(args.cwd);
+    const outFile = createTempOutputFile();
     const cliArgs = buildAskArgs({ ...args, cwd: workingDir }, outFile);
-    const result = await runCodexJsonl({
-      args: cliArgs,
-      prompt,
-      cwd: workingDir,
-      timeoutSec: args.timeout_sec,
-      outputLastMessageFile: outFile,
-    });
-    const text = formatCodexResult(result, {
-      mode: "ask",
-      sandbox: args.sandbox ?? "read-only",
-      cwd: workingDir,
-    });
-    return {
-      content: [{ type: "text", text }],
-      isError: !result.ok,
-    };
-  } finally {
-    safeUnlink(outFile);
-  }
-}
 
-async function handleCodexReply(args) {
-  const prompt = typeof args?.prompt === "string" ? args.prompt.trim() : "";
-  if (!prompt) {
-    return {
-      content: [{ type: "text", text: "Error: `prompt` must be a non-empty string." }],
-      isError: true,
-    };
+    return await withSlot(signal, async () => {
+      try {
+        const result = await runner.runCodexJsonl({
+          args: cliArgs,
+          prompt,
+          cwd: workingDir,
+          timeoutSec: args.timeout_sec,
+          outputLastMessageFile: outFile,
+          signal,
+        });
+        const text = formatCodexResult(result, {
+          mode: "ask",
+          sandbox: args.sandbox ?? "read-only",
+          cwd: workingDir,
+        });
+        return {
+          content: [{ type: "text", text }],
+          isError: !result.ok,
+        };
+      } finally {
+        safeUnlink(outFile);
+      }
+    });
   }
 
-  const workingDir = validateWorkingDirectory(args.cwd);
-  const outFile = createTempOutputFile();
-  try {
+  async function handleCodexReply(args, signal) {
+    const prompt = typeof args?.prompt === "string" ? args.prompt.trim() : "";
+    if (!prompt) {
+      return {
+        content: [
+          { type: "text", text: "Error: `prompt` must be a non-empty string." },
+        ],
+        isError: true,
+      };
+    }
+
+    const workingDir = validateWorkingDirectory(args.cwd);
+    const outFile = createTempOutputFile();
     const cliArgs = buildReplyArgs(args, outFile);
-    const result = await runCodexJsonl({
-      args: cliArgs,
-      prompt,
-      cwd: workingDir,
-      timeoutSec: args.timeout_sec,
-      outputLastMessageFile: outFile,
-    });
-    const text = formatCodexResult(result, {
-      mode: "reply",
-      cwd: workingDir,
-    });
-    return {
-      content: [{ type: "text", text }],
-      isError: !result.ok,
-    };
-  } finally {
-    safeUnlink(outFile);
-  }
-}
 
-async function handleCodexReview(args = {}) {
-  const workingDir = validateWorkingDirectory(args.cwd);
-  const gitModeFlags = [
-    args.uncommitted ? "uncommitted" : null,
-    args.base ? "base" : null,
-    args.commit ? "commit" : null,
-  ].filter(Boolean);
-
-  if (gitModeFlags.length > 1) {
-    return {
-      content: [
-        {
-          type: "text",
-          text: `Error: specify at most one of uncommitted, base, or commit (received: ${gitModeFlags.join(", ")}).`,
-        },
-      ],
-      isError: true,
-    };
+    return await withSlot(signal, async () => {
+      try {
+        const result = await runner.runCodexJsonl({
+          args: cliArgs,
+          prompt,
+          cwd: workingDir,
+          timeoutSec: args.timeout_sec,
+          outputLastMessageFile: outFile,
+          signal,
+        });
+        const text = formatCodexResult(result, {
+          mode: "reply",
+          cwd: workingDir,
+        });
+        return {
+          content: [{ type: "text", text }],
+          isError: !result.ok,
+        };
+      } finally {
+        safeUnlink(outFile);
+      }
+    });
   }
 
-  const outFile = createTempOutputFile();
-  try {
-    // Use native `codex exec review` when a Git target flag is specified and no extra custom prompt/files conflict.
+  async function handleCodexReview(args = {}, signal) {
+    const workingDir = validateWorkingDirectory(args.cwd);
+    const gitModeFlags = [
+      args.uncommitted ? "uncommitted" : null,
+      args.base ? "base" : null,
+      args.commit ? "commit" : null,
+    ].filter(Boolean);
+
+    if (gitModeFlags.length > 1) {
+      return {
+        content: [
+          {
+            type: "text",
+            text: `Error: specify at most one of uncommitted, base, or commit (received: ${gitModeFlags.join(", ")}).`,
+          },
+        ],
+        isError: true,
+      };
+    }
+
+    const outFile = createTempOutputFile();
     const useNativeGitReview =
       gitModeFlags.length === 1 &&
       !args.focus &&
       (!Array.isArray(args.files) || args.files.length === 0);
 
+    let cliArgs;
+    let prompt = null;
+    let modeLabel;
+
     if (useNativeGitReview) {
-      const cliArgs = buildGitReviewArgs(args, outFile);
-      const result = await runCodexJsonl({
-        args: cliArgs,
-        prompt: null,
-        cwd: workingDir,
-        timeoutSec: args.timeout_sec,
-        outputLastMessageFile: outFile,
-      });
-      const text = formatCodexResult(result, {
-        mode: `review:git:${gitModeFlags[0]}`,
-        sandbox: "read-only",
-        cwd: workingDir,
-      });
-      return {
-        content: [{ type: "text", text }],
-        isError: !result.ok,
-      };
-    }
-
-    // Read-only structured review via `codex exec` (works with or without Git, supports custom focus & file lists).
-    const promptParts = [
-      "Perform an independent, rigorous code review in read-only mode. Do NOT modify files.",
-      "Prioritize real bugs, correctness flaws, security/safety issues, edge cases, and architectural risks over style nits.",
-      "Report findings grouped by severity ([P0 Critical], [P1 High], [P2 Medium], [P3 Low]) with exact file paths, line references, root causes, and concrete fixes. If no material issues exist, state that explicitly.",
-    ];
-
-    if (args.uncommitted) {
-      promptParts.push(
-        "Scope: inspect uncommitted changes in the workspace (staged, unstaged, untracked)."
-      );
-    } else if (args.base) {
-      promptParts.push(`Scope: inspect changes relative to base branch \`${args.base}\`.`);
-    } else if (args.commit) {
-      promptParts.push(`Scope: inspect changes introduced by commit \`${args.commit}\`.`);
-    }
-
-    if (Array.isArray(args.files) && args.files.length > 0) {
-      promptParts.push(
-        "Target files to inspect:\n" +
-          args.files.map((f) => `- ${f}`).join("\n")
-      );
-    }
-
-    if (args.focus) {
-      promptParts.push(`Additional review focus:\n${args.focus}`);
-    }
-
-    const reviewPrompt = promptParts.join("\n\n");
-    const cliArgs = buildAskArgs(
-      {
-        cwd: workingDir,
-        sandbox: "read-only",
-        approval_mode: "never",
-        model: args.model,
-        effort: args.effort,
-        ephemeral: args.ephemeral,
-        skip_git_repo_check: true,
-      },
-      outFile
-    );
-
-    const result = await runCodexJsonl({
-      args: cliArgs,
-      prompt: reviewPrompt,
-      cwd: workingDir,
-      timeoutSec: args.timeout_sec,
-      outputLastMessageFile: outFile,
-    });
-    const text = formatCodexResult(result, {
-      mode: "review:read-only",
-      sandbox: "read-only",
-      cwd: workingDir,
-    });
-    return {
-      content: [{ type: "text", text }],
-      isError: !result.ok,
-    };
-  } finally {
-    safeUnlink(outFile);
-  }
-}
-
-async function handleToolCall(params) {
-  const name = params?.name;
-  const toolArgs = params?.arguments ?? {};
-
-  switch (name) {
-    case "codex_health":
-      return await handleCodexHealth(toolArgs);
-    case "codex_ask":
-      return await handleCodexAsk(toolArgs);
-    case "codex_reply":
-      return await handleCodexReply(toolArgs);
-    case "codex_review":
-      return await handleCodexReview(toolArgs);
-    default:
-      return {
-        content: [{ type: "text", text: `Unknown tool: ${name}` }],
-        isError: true,
-      };
-  }
-}
-
-async function handleMessage(msg) {
-  if (!msg || typeof msg !== "object" || msg.jsonrpc !== "2.0") {
-    if (msg && msg.id !== undefined) {
-      sendError(msg.id, -32600, "Invalid Request");
-    }
-    return;
-  }
-
-  const hasId = Object.prototype.hasOwnProperty.call(msg, "id");
-  const { id, method, params } = msg;
-
-  // Notifications have no id and must not receive a response.
-  if (!hasId) {
-    return;
-  }
-
-  try {
-    switch (method) {
-      case "initialize": {
-        const requested = params?.protocolVersion;
-        const protocolVersion = SUPPORTED_PROTOCOL_VERSIONS.has(requested)
-          ? requested
-          : "2025-03-26";
-        sendResult(id, {
-          protocolVersion,
-          capabilities: {
-            tools: {},
-          },
-          serverInfo: SERVER_INFO,
-        });
-        return;
-      }
-
-      case "ping": {
-        sendResult(id, {});
-        return;
-      }
-
-      case "tools/list": {
-        sendResult(id, { tools: TOOLS });
-        return;
-      }
-
-      case "tools/call": {
-        const res = await handleToolCall(params);
-        sendResult(id, res);
-        return;
-      }
-
-      default: {
-        sendError(id, -32601, `Method not found: ${method}`);
-        return;
-      }
-    }
-  } catch (err) {
-    if (method === "tools/call") {
-      sendResult(id, {
-        content: [
-          {
-            type: "text",
-            text: `Error executing ${params?.name || "tool"}: ${err?.message || String(err)}`,
-          },
-        ],
-        isError: true,
-      });
+      cliArgs = buildGitReviewArgs(args, outFile);
+      modeLabel = `review:git:${gitModeFlags[0]}`;
     } else {
-      sendError(id, -32603, err?.message || "Internal error");
+      const promptParts = [
+        "Perform an independent, rigorous code review in read-only mode. Do NOT modify files.",
+        "Prioritize real bugs, correctness flaws, security/safety issues, edge cases, and architectural risks over style nits.",
+        "Report findings grouped by severity ([P0 Critical], [P1 High], [P2 Medium], [P3 Low]) with exact file paths, line references, root causes, and concrete fixes. If no material issues exist, state that explicitly.",
+      ];
+
+      if (args.uncommitted) {
+        promptParts.push(
+          "Scope: inspect uncommitted changes in the workspace (staged, unstaged, untracked)."
+        );
+      } else if (args.base) {
+        promptParts.push(
+          `Scope: inspect changes relative to base branch \`${args.base}\`.`
+        );
+      } else if (args.commit) {
+        promptParts.push(
+          `Scope: inspect changes introduced by commit \`${args.commit}\`.`
+        );
+      }
+
+      if (Array.isArray(args.files) && args.files.length > 0) {
+        promptParts.push(
+          "Target files to inspect:\n" +
+            args.files.map((f) => `- ${f}`).join("\n")
+        );
+      }
+
+      if (args.focus) {
+        promptParts.push(`Additional review focus:\n${args.focus}`);
+      }
+
+      prompt = promptParts.join("\n\n");
+      cliArgs = buildAskArgs(
+        {
+          cwd: workingDir,
+          sandbox: "read-only",
+          approval_mode: "never",
+          model: args.model,
+          effort: args.effort,
+          ephemeral: args.ephemeral,
+          skip_git_repo_check: true,
+        },
+        outFile
+      );
+      modeLabel = "review:read-only";
+    }
+
+    return await withSlot(signal, async () => {
+      try {
+        const result = await runner.runCodexJsonl({
+          args: cliArgs,
+          prompt,
+          cwd: workingDir,
+          timeoutSec: args.timeout_sec,
+          outputLastMessageFile: outFile,
+          signal,
+        });
+        const text = formatCodexResult(result, {
+          mode: modeLabel,
+          sandbox: "read-only",
+          cwd: workingDir,
+        });
+        return {
+          content: [{ type: "text", text }],
+          isError: !result.ok,
+        };
+      } finally {
+        safeUnlink(outFile);
+      }
+    });
+  }
+
+  async function handleToolCall(params, signal) {
+    const name = params?.name;
+    const toolArgs = params?.arguments ?? {};
+
+    switch (name) {
+      case "codex_health":
+        return await handleCodexHealth(toolArgs, signal);
+      case "codex_ask":
+        return await handleCodexAsk(toolArgs, signal);
+      case "codex_reply":
+        return await handleCodexReply(toolArgs, signal);
+      case "codex_review":
+        return await handleCodexReview(toolArgs, signal);
+      default:
+        return {
+          content: [{ type: "text", text: `Unknown tool: ${name}` }],
+          isError: true,
+        };
     }
   }
+
+  function handleCancelNotification(params) {
+    if (!params || !Object.prototype.hasOwnProperty.call(params, "requestId")) {
+      return;
+    }
+    const reqId = params.requestId;
+    if (!isValidJsonRpcId(reqId)) {
+      return;
+    }
+    const entry = inFlight.get(reqId);
+    if (entry && !entry.cancelled) {
+      entry.cancelled = true;
+      entry.controller.abort(params.reason || "Cancelled by client");
+    }
+  }
+
+  async function handleMessage(msg) {
+    if (!msg || typeof msg !== "object" || msg.jsonrpc !== "2.0") {
+      if (msg && isValidJsonRpcId(msg.id)) {
+        sendError(msg.id, -32600, "Invalid Request");
+      }
+      return;
+    }
+
+    const hasId = Object.prototype.hasOwnProperty.call(msg, "id");
+    const { id, method, params } = msg;
+
+    // Notifications (no id): handle cancellation, ignore others with no response.
+    if (!hasId) {
+      if (method === "notifications/cancelled") {
+        handleCancelNotification(params);
+      }
+      return;
+    }
+
+    if (!isValidJsonRpcId(id)) {
+      sendError(null, -32600, "Invalid Request: id must be a string or finite number.");
+      return;
+    }
+
+    if (inFlight.has(id)) {
+      sendError(id, -32600, `Duplicate active request id: ${JSON.stringify(id)}`);
+      return;
+    }
+
+    const controller = new AbortController();
+    const entry = { controller, cancelled: false };
+    inFlight.set(id, entry);
+
+    try {
+      switch (method) {
+        case "initialize": {
+          const requested = params?.protocolVersion;
+          const protocolVersion = SUPPORTED_PROTOCOL_VERSIONS.has(requested)
+            ? requested
+            : "2025-03-26";
+          if (!entry.cancelled) {
+            sendResult(id, {
+              protocolVersion,
+              capabilities: {
+                tools: {},
+              },
+              serverInfo: SERVER_INFO,
+            });
+          }
+          return;
+        }
+
+        case "ping": {
+          if (!entry.cancelled) {
+            sendResult(id, {});
+          }
+          return;
+        }
+
+        case "tools/list": {
+          if (!entry.cancelled) {
+            sendResult(id, { tools: TOOLS });
+          }
+          return;
+        }
+
+        case "tools/call": {
+          const res = await handleToolCall(params, controller.signal);
+          // Per MCP cancellation spec, suppress responses for cancelled requests.
+          if (!entry.cancelled) {
+            sendResult(id, res);
+          }
+          return;
+        }
+
+        default: {
+          if (!entry.cancelled) {
+            sendError(id, -32601, `Method not found: ${method}`);
+          }
+          return;
+        }
+      }
+    } catch (err) {
+      if (entry.cancelled) {
+        return;
+      }
+      if (method === "tools/call") {
+        sendResult(id, {
+          content: [
+            {
+              type: "text",
+              text: `Error executing ${params?.name || "tool"}: ${err?.message || String(err)}`,
+            },
+          ],
+          isError: true,
+        });
+      } else {
+        sendError(id, -32603, err?.message || "Internal error");
+      }
+    } finally {
+      inFlight.delete(id);
+    }
+  }
+
+  function cancelAllInFlight(reason = "Server shutting down") {
+    for (const entry of inFlight.values()) {
+      entry.cancelled = true;
+      entry.controller.abort(reason);
+    }
+  }
+
+  return {
+    handleMessage,
+    cancelAllInFlight,
+    sendError,
+    getInFlightCount: () => inFlight.size,
+  };
 }
 
-function startStdioServer() {
+export function startStdioServer(options = {}) {
+  const maxFrameBytes = options.maxFrameBytes ?? BRIDGE_LIMITS.MAX_FRAME_BYTES;
+  const maxBatchSize = options.maxBatchSize ?? BRIDGE_LIMITS.MAX_BATCH_SIZE;
+  let stdoutBackpressured = false;
+
+  const writeLineWithBackpressure = (line) => {
+    const ok = process.stdout.write(line);
+    if (!ok && !stdoutBackpressured) {
+      stdoutBackpressured = true;
+      process.stdin.pause();
+    }
+  };
+
+  process.stdout.on("drain", () => {
+    if (stdoutBackpressured) {
+      stdoutBackpressured = false;
+      if (!stdinEnded) {
+        process.stdin.resume();
+      }
+    }
+  });
+
+  const controller = createBridgeController({
+    ...options,
+    writeLine: writeLineWithBackpressure,
+  });
+
   const decoder = new StringDecoder("utf8");
   let buffer = "";
-  let inFlight = 0;
+  let skippingOversizedFrame = false;
+  let pendingTasks = 0;
   let stdinEnded = false;
 
-  const maybeExitAfterDrain = () => {
-    if (stdinEnded && inFlight === 0) {
-      process.exit(0);
+  const maybeFinalize = () => {
+    if (stdinEnded && pendingTasks === 0) {
+      // Allow Node.js to flush stdout naturally instead of abrupt process.exit(0).
+      process.exitCode = 0;
     }
   };
 
   const dispatchMessage = (m) => {
-    inFlight += 1;
-    handleMessage(m)
+    pendingTasks += 1;
+    controller
+      .handleMessage(m)
       .catch((err) => {
         process.stderr.write(
           `[codex-bridge] Unhandled message error: ${err?.stack || err}\n`
         );
       })
       .finally(() => {
-        inFlight -= 1;
-        maybeExitAfterDrain();
+        pendingTasks -= 1;
+        maybeFinalize();
       });
+  };
+
+  const processRawFrame = (rawLine) => {
+    const trimmed = rawLine.trim();
+    if (!trimmed) return;
+    let parsed;
+    try {
+      parsed = JSON.parse(trimmed);
+    } catch (err) {
+      controller.sendError(null, -32700, `Parse error: ${err.message}`);
+      return;
+    }
+    if (Array.isArray(parsed)) {
+      if (parsed.length === 0) {
+        controller.sendError(null, -32600, "Invalid Request: empty batch.");
+        return;
+      }
+      if (parsed.length > maxBatchSize) {
+        controller.sendError(
+          null,
+          -32600,
+          `Invalid Request: batch size ${parsed.length} exceeds limit of ${maxBatchSize}.`
+        );
+        return;
+      }
+      for (const m of parsed) {
+        dispatchMessage(m);
+      }
+      return;
+    }
+    dispatchMessage(parsed);
   };
 
   process.stdout.on("error", (err) => {
     if (err?.code === "EPIPE" || err?.code === "ERR_STREAM_DESTROYED") {
+      controller.cancelAllInFlight("stdout closed");
       killAllActiveChildren();
-      process.exit(0);
+      process.exitCode = 0;
+      process.stdin.destroy();
     }
   });
 
   process.stdin.on("data", (chunk) => {
-    buffer += decoder.write(chunk);
-    let nlIndex;
-    while ((nlIndex = buffer.indexOf("\n")) !== -1) {
-      const rawLine = buffer.slice(0, nlIndex).replace(/\r$/, "");
-      buffer = buffer.slice(nlIndex + 1);
-      if (!rawLine.trim()) continue;
+    const text = decoder.write(chunk);
+    let offset = 0;
+    while (offset < text.length) {
+      const nlIndex = text.indexOf("\n", offset);
+      if (nlIndex === -1) {
+        if (!skippingOversizedFrame) {
+          buffer += text.slice(offset);
+          if (Buffer.byteLength(buffer, "utf8") > maxFrameBytes) {
+            buffer = "";
+            skippingOversizedFrame = true;
+            controller.sendError(
+              null,
+              -32600,
+              `JSON-RPC frame exceeds maximum size of ${maxFrameBytes} bytes.`
+            );
+          }
+        }
+        break;
+      }
 
-      let parsed;
-      try {
-        parsed = JSON.parse(rawLine);
-      } catch (err) {
-        sendError(null, -32700, `Parse error: ${err.message}`);
+      const segment = text.slice(offset, nlIndex).replace(/\r$/, "");
+      offset = nlIndex + 1;
+
+      if (skippingOversizedFrame) {
+        skippingOversizedFrame = false;
         continue;
       }
 
-      // Support JSON-RPC single message (and defensively batch arrays).
-      const messages = Array.isArray(parsed) ? parsed : [parsed];
-      for (const m of messages) {
-        dispatchMessage(m);
+      const fullLine = buffer + segment;
+      buffer = "";
+
+      if (Buffer.byteLength(fullLine, "utf8") > maxFrameBytes) {
+        controller.sendError(
+          null,
+          -32600,
+          `JSON-RPC frame exceeds maximum size of ${maxFrameBytes} bytes.`
+        );
+        continue;
       }
+
+      processRawFrame(fullLine);
     }
   });
 
   process.stdin.on("end", () => {
     const tail = (buffer + decoder.end()).trim();
-    if (tail) {
-      try {
-        const parsed = JSON.parse(tail);
-        const messages = Array.isArray(parsed) ? parsed : [parsed];
-        for (const m of messages) {
-          dispatchMessage(m);
-        }
-      } catch {
-        // Ignore incomplete trailing bytes on EOF.
+    buffer = "";
+    if (!skippingOversizedFrame && tail) {
+      if (Buffer.byteLength(tail, "utf8") > maxFrameBytes) {
+        controller.sendError(
+          null,
+          -32600,
+          `JSON-RPC frame exceeds maximum size of ${maxFrameBytes} bytes.`
+        );
+      } else {
+        processRawFrame(tail);
       }
     }
     stdinEnded = true;
-    maybeExitAfterDrain();
+    maybeFinalize();
   });
 
-  process.on("SIGINT", () => {
+  const handleSignal = (sig) => {
+    controller.cancelAllInFlight(`Received ${sig}`);
     killAllActiveChildren();
-    process.exit(0);
-  });
-  process.on("SIGTERM", () => {
-    killAllActiveChildren();
-    process.exit(0);
-  });
+    process.stdin.destroy();
+    process.exitCode = 0;
+  };
+
+  process.on("SIGINT", () => handleSignal("SIGINT"));
+  process.on("SIGTERM", () => handleSignal("SIGTERM"));
   process.on("exit", () => {
     killAllActiveChildren();
   });
+
+  return controller;
 }
 
-startStdioServer();
+function isDirectEntrypoint() {
+  if (!process.argv[1]) return false;
+  const entry = path.resolve(process.argv[1]);
+  const self = path.resolve(fileURLToPath(import.meta.url));
+  return process.platform === "win32"
+    ? entry.toLowerCase() === self.toLowerCase()
+    : entry === self;
+}
+
+if (isDirectEntrypoint()) {
+  startStdioServer();
+}

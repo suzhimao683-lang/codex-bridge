@@ -1,7 +1,7 @@
 {
   "name": "codex-bridge",
   "displayName": "Codex Bridge",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "Bridges local OpenAI Codex CLI into Antigravity via a zero-dependency MCP server for second-opinion planning, delegated coding, multi-turn debugging, and independent code review.",
   "author": {
     "name": "素质猫 (suzhimao683-lang)",

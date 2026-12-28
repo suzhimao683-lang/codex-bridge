@@ -62,7 +62,9 @@ git clone https://github.com/suzhimao683-lang/codex-bridge.git ~/.gemini/config/
 Antigravity 会自动发现并启用 `codex-bridge` 插件，无需安装任何 npm 依赖。
 
 ### 可选配置
-如果自动定位不到你的 `codex` 可执行文件，可在 `mcp_config.json` 中手动指定 `CODEX_BIN`：
+- 如果自动定位不到 `codex.exe`，可在 `mcp_config.json` 中通过 `CODEX_BIN` 指定**真实可执行文件路径**（出于安全考虑，Windows 下拒绝经由 `cmd.exe` 执行 `.cmd`/`.bat` 包装脚本）。
+- 可通过 `CODEX_BRIDGE_MAX_CONCURRENCY`（范围 `1..8`，默认 `4`）控制最大并发 Codex 进程数。
+
 ```json
 {
   "mcpServers": {
@@ -70,12 +72,25 @@ Antigravity 会自动发现并启用 `codex-bridge` 插件，无需安装任何 
       "command": "node",
       "args": ["server/codex-mcp-bridge.mjs"],
       "env": {
-        "CODEX_BIN": "/path/to/codex"
+        "CODEX_BIN": "/path/to/codex.exe",
+        "CODEX_BRIDGE_MAX_CONCURRENCY": "4"
       }
     }
   }
 }
 ```
+
+### 运行测试
+
+```bash
+node --test tests/codex-bridge.test.mjs
+```
+
+### 安全与稳定性特性（v1.1.0，经 Codex 交叉审查加固）
+- 严格禁用 Windows `cmd.exe` 动态参数调用，仅以 `shell: false` 直跑真实二进制，并校验 `thread_id`（UUID / `--last`）与 CLI 参数防选项注入。
+- Windows 超时/取消时优先同步执行 `taskkill /T /F` 清理完整进程树，并附带管道排空兜底，杜绝孤儿子进程泄漏。
+- 原生 Git Review 同时在 CLI（`exec -s read-only review`）与配置层（`-c sandbox_mode="read-only"`）双锁只读沙箱。
+- 完整支持 MCP `notifications/cancelled` 取消在途/排队请求、4 MiB 单帧上限、并发信号量与有界队列、JSONL 输出内存封顶及 `stdout` 自然排空退出。
 
 ---
 
