@@ -1,0 +1,15 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128" fill="none">
+  <defs>
+    <linearGradient id="bridgeGrad" x1="20" y1="24" x2="108" y2="104" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#4F8CFF"/>
+      <stop offset="50%" stop-color="#7C5CFF"/>
+      <stop offset="100%" stop-color="#10B981"/>
+    </linearGradient>
+  </defs>
+  <rect x="14" y="14" width="100" height="100" rx="24" fill="url(#bridgeGrad)"/>
+  <path d="M34 78 C46 46, 82 46, 94 78" stroke="#FFFFFF" stroke-width="7" stroke-linecap="round"/>
+  <path d="M30 78 H98" stroke="#FFFFFF" stroke-width="5" stroke-linecap="round" opacity="0.85"/>
+  <circle cx="38" cy="52" r="9" fill="#FFFFFF"/>
+  <circle cx="90" cy="52" r="9" fill="#FFFFFF"/>
+  <circle cx="64" cy="40" r="5" fill="#FFFFFF" opacity="0.9"/>
+</svg>

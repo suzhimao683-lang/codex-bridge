@@ -1,0 +1,21 @@
+{
+  "name": "codex-bridge",
+  "displayName": "Codex Bridge",
+  "version": "1.0.0",
+  "description": "Bridges local OpenAI Codex CLI into Antigravity via a zero-dependency MCP server for second-opinion planning, delegated coding, multi-turn debugging, and independent code review.",
+  "author": {
+    "name": "素质猫 (suzhimao683-lang)",
+    "url": "https://github.com/suzhimao683-lang"
+  },
+  "homepage": "https://github.com/suzhimao683-lang/codex-bridge",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/suzhimao683-lang/codex-bridge"
+  },
+  "logo": "assets/logo.svg",
+  "suggestedPrompts": [
+    "检查一下 Codex 桥梁的健康状态，确认能正常连上本地 Codex",
+    "让 Codex 以只读模式帮我独立审查当前项目的代码风险和边界 Bug",
+    "我和 Codex 分工合作：你先出架构设计，再请 Codex 评审并提出反方意见"
+  ]
+}
