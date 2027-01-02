@@ -1,5 +1,7 @@
 # Codex Bridge for Antigravity
 
+[![M8ven评分](https://m8ven.ai/badge/mcp/suzhimao683-lang-codex-bridge-3466wg?v=927e15e4e9de12ad372533a8cbdcc689)](https://m8ven.ai/mcp/suzhimao683-lang-codex-bridge-3466wg?s=readme)
+
 > 一个零依赖的 **Node.js MCP Bridge + Antigravity 插件**，把本机 **OpenAI Codex CLI** 丝滑接入 **Google Antigravity**，实现双模型协同规划、委派编码、多轮排错与独立对抗式 Code Review。
 
 ## 为什么做这个插件？
