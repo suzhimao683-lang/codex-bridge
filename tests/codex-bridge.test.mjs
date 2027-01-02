@@ -567,3 +567,73 @@ test("Round-3 P1: orphan cleanup is fail-closed and never touches unrelated live
     }
   }
 });
+
+test("codex_health reports the resolved binary, version, and summary/full doctor output", async () => {
+  const sent = [];
+  const plainCalls = [];
+  const bridge = createBridgeController({
+    writeLine: (line) => sent.push(JSON.parse(line)),
+    runner: {
+      resolveCodexBinary: ({ forceRefresh }) => {
+        assert.equal(forceRefresh, true);
+        return { command: "/mock/codex", prefixArgs: [], via: "mock" };
+      },
+      runCodexPlain: async ({ args, timeoutSec, signal }) => {
+        plainCalls.push({ args, timeoutSec });
+        assert.ok(signal instanceof AbortSignal);
+        if (args[0] === "--version") {
+          return {
+            ok: true,
+            exitCode: 0,
+            stdout: "codex-cli 0.0.0-test",
+            stderr: "",
+          };
+        }
+        return {
+          ok: true,
+          exitCode: 0,
+          stdout: args.includes("--summary")
+            ? "doctor summary: ok"
+            : "doctor full report: ok",
+          stderr: "",
+        };
+      },
+      runCodexJsonl: async () => {
+        throw new Error("codex_health must not start a Codex session");
+      },
+    },
+  });
+
+  await bridge.handleMessage({
+    jsonrpc: "2.0",
+    id: "health-summary",
+    method: "tools/call",
+    params: { name: "codex_health", arguments: {} },
+  });
+  await bridge.handleMessage({
+    jsonrpc: "2.0",
+    id: "health-full",
+    method: "tools/call",
+    params: { name: "codex_health", arguments: { full: true } },
+  });
+
+  assert.deepEqual(plainCalls, [
+    { args: ["--version"], timeoutSec: 15 },
+    { args: ["doctor", "--summary"], timeoutSec: 30 },
+    { args: ["--version"], timeoutSec: 15 },
+    { args: ["doctor"], timeoutSec: 30 },
+  ]);
+
+  const summary = sent.find((message) => message.id === "health-summary");
+  assert.equal(summary.result.isError, false);
+  assert.match(summary.result.content[0].text, /\[codex_bridge:health\]/);
+  assert.match(summary.result.content[0].text, /binary: \/mock\/codex/);
+  assert.match(summary.result.content[0].text, /resolved_via: mock/);
+  assert.match(summary.result.content[0].text, /version: codex-cli 0\.0\.0-test/);
+  assert.match(summary.result.content[0].text, /doctor_exit_code: 0/);
+  assert.match(summary.result.content[0].text, /doctor summary: ok/);
+
+  const full = sent.find((message) => message.id === "health-full");
+  assert.equal(full.result.isError, false);
+  assert.match(full.result.content[0].text, /doctor full report: ok/);
+});
